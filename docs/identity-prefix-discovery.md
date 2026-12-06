@@ -56,6 +56,13 @@ The transition changes future allocations and preserves existing IDs, counters
 and template definitions. The `role_allocators` in the receipt identify exactly
 which sequences will be used.
 
+When a role changes, the transition plan lists direct runtime sequence grants
+associated with the displaced prefixes. The apply transaction releases those
+grants and reapplies the native sequence classification. A sequence still used
+by stored records or another authorized binding keeps its eligible access. The
+result names the grants actually retired. All historical identifiers and
+sequence positions remain available.
+
 ## Existing evidence, without a database connection
 
 `tapdb db identity prefix-from-evidence` consumes existing successful native

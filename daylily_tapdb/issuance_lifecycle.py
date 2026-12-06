@@ -84,6 +84,35 @@ def _governance(cfg: Mapping[str, Any], after: IssuanceProfile) -> list[dict[str
     return claims
 
 
+def _displaced_runtime_grants(
+    connection: Any, target: Mapping[str, Any], prefixes: set[str],
+) -> list[dict[str, Any]]:
+    """Capture the runtime's direct grants on allocators leaving its policy."""
+    if not prefixes:
+        return []
+    rows = connection.execute(text("""
+        SELECT c.oid::bigint AS oid, c.relname::text AS name,
+               pg_catalog.pg_get_userbyid(c.relowner) AS owner,
+               pg_catalog.pg_get_userbyid(a.grantor) AS grantor,
+               a.privilege_type AS privilege, a.is_grantable AS grantable
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        CROSS JOIN LATERAL pg_catalog.aclexplode(c.relacl) a
+        JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
+        WHERE n.nspname = :schema AND c.relkind = 'S'
+          AND c.relname = ANY(:names) AND r.rolname = :runtime
+        ORDER BY c.relname, a.privilege_type, a.grantor
+    """), {"schema": target["schema_name"], "runtime": target["user"],
+           "names": [p.lower() + "_instance_seq" for p in sorted(prefixes)]}).mappings()
+    grants = []
+    for row in rows:
+        if (row["owner"] != target["operator_user"] or row["grantor"] != row["owner"]
+                or row["privilege"] not in {"SELECT", "USAGE"} or row["grantable"]):
+            raise IssuanceTransitionError(f"Unexpected existing allocator grant on {row['name']}")
+        grants.append(dict(row))
+    return grants
+
+
 def _plan(
     connection: Any, cfg: Mapping[str, Any], before: IssuanceProfile,
     after: IssuanceProfile, attribution: Attribution,
@@ -169,6 +198,17 @@ def _plan(
                for prefix in sorted(allocators)]
     details = {"role_allocators": catalog} if role_change else {
         ("external_reference_allocator" if reference_change else "template_allocator"): catalog[0]}
+    if role_change:
+        previous = {row["prefix"] for row in bindings}
+        if before.role_prefixes:
+            previous.update(before.role_prefixes.prefixes())
+        if before.external_reference_prefix:
+            previous.add(before.external_reference_prefix)
+        displaced = previous - allocators
+        if after.prefix:
+            displaced.discard(after.prefix)
+        details["displaced_runtime_grants"] = _displaced_runtime_grants(connection, target, displaced)
+        changes.append("Release the recorded direct grants on displaced allocators and regrant those still in use")
     return _seal({
         "format": _FORMAT, "operation": operation,
         "status": "planned",
@@ -300,13 +340,25 @@ def transition_issuance_profile(
                   role_prefixes=CAST(:roles AS jsonb)
             WHERE domain_code=:domain AND issuer_app_code=:owner
         """), params)
+        # Some old allocators have no stored rows or other active bindings. Drop
+        # only their reviewed direct grants before the normal classifier runs.
+        # It restores every still-proven grant and enforces the existing limits.
+        for previous in plan.get("displaced_runtime_grants", []):
+            sequence = f"{schema}.{_ident(previous['name'])}"
+            runtime = _ident(target["user"])
+            connection.execute(text(
+                f"REVOKE {previous['privilege']} ON SEQUENCE {sequence} FROM {runtime} RESTRICT"
+            ))
         grants = grant_proven_runtime_sequences(connection, {**cfg, "issuance_profile": after.to_dict()})
+    retained = {grant["name"] for grant in grants}
     result = _seal({
         "format": _FORMAT, "operation": plan["operation"], "status": "applied",
         "native_version": __version__,
         "plan_sha256": plan["sha256"], "target": target, "physical_target": plan["physical_target"],
         "operator": target["operator_user"], "attribution": asdict(attribution),
         "previous_profile": before.to_dict(), "new_profile": after.to_dict(),
+        "retired_runtime_grants": [grant for grant in plan.get("displaced_runtime_grants", [])
+                                   if grant["name"] not in retained],
         "grants": grants, "preserved": plan["preserved"], "applied_at": datetime.now(UTC).isoformat(),
         "next_action": "Use db-config update --issuance-profile-json with new_profile, then restart consumers",
     })
