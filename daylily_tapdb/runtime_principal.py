@@ -665,7 +665,7 @@ def _managed_sequence_bindings(
         elif mapping["kind"] == "prefix":
             allowed = any(
                 evidence["source"]
-                in {"stored_rows", "template_binding", "identity_binding", "external_reference_binding"}
+                in {"stored_rows", "template_binding", "identity_binding", "external_reference_binding", "role_prefix_binding"}
                 and evidence.get("table") in _WRITABLE | _READABLE
                 and evidence.get("scope")
                 == {
@@ -682,9 +682,14 @@ def _managed_sequence_bindings(
                 )
             )
             if target["issuance_profile"]["mode"] != "canonical":
-                allowed = allowed and mapping["prefix"] in set(
-                    profile_from_config(target).identity_prefixes().values()
-                )
+                profile = profile_from_config(target)
+                issued = set(profile.identity_prefixes().values())
+                if profile.role_prefixes is not None:
+                    issued.update(profile.role_prefixes.prefixes())
+                    # Existing template-authoring contracts can still require
+                    # the declared allocator's sequence on this same issuer.
+                    issued.add(profile.prefix)
+                allowed = allowed and mapping["prefix"] in issued
         else:
             allowed = False
         if not allowed:

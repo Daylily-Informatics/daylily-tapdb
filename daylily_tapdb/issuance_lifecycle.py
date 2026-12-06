@@ -37,6 +37,15 @@ def _profiles(
     cfg: Mapping[str, Any], expected: Mapping[str, Any], requested: Mapping[str, Any],
 ) -> tuple[IssuanceProfile, IssuanceProfile]:
     before, after = IssuanceProfile.from_mapping(expected), IssuanceProfile.from_mapping(requested)
+    if profile_from_config(cfg) != before:
+        raise IssuanceTransitionError("The config must retain the expected old profile until apply succeeds")
+    if before.role_prefixes is not None or after.role_prefixes is not None:
+        base_before, base_after = before.to_dict(), after.to_dict()
+        old = base_before.pop("role_prefixes", None)
+        new = base_after.pop("role_prefixes", None)
+        if old == new or base_before != base_after:
+            raise IssuanceTransitionError("Change only the prospective role allocations in this transition")
+        return before, after
     canonical_change = before.mode == after.mode == "canonical"
     split_change = before.mode in {"single_prefix", "template_split"} and after.mode == "template_split"
     template_change = (canonical_change or split_change) and before.prefix == after.prefix and (
@@ -49,8 +58,6 @@ def _profiles(
     )
     if not (template_change or reference_change):
         raise IssuanceTransitionError("Change exactly one prospective template or canonical external-reference allocator")
-    if profile_from_config(cfg) != before:
-        raise IssuanceTransitionError("The explicit config must retain the expected old profile until apply succeeds")
     return before, after
 
 
@@ -58,7 +65,10 @@ def _governance(cfg: Mapping[str, Any], after: IssuanceProfile) -> list[dict[str
     claims = []
     owners = {entity: (prefix, after.identity_prefix_owner(entity, cfg["owner_repo_name"]))
               for entity, prefix in after.identity_prefixes().items()}
-    if after.external_reference_prefix:
+    if after.role_prefixes is not None:
+        for prefix in after.role_prefixes.prefixes():
+            owners[f"role:{prefix}"] = (prefix, cfg["owner_repo_name"])
+    elif after.external_reference_prefix:
         owners["external_reference"] = (after.external_reference_prefix, cfg["owner_repo_name"])
     for entity, (prefix, owner) in sorted(owners.items()):
         governance = GovernanceContext.load(
@@ -108,7 +118,8 @@ def _plan(
     """), {"domain": target["domain_code"], "owner": target["owner_repo_name"]}).scalar_one_or_none()
     expected_fields = {"version": before.version, "mode": before.mode,
                        "prefix": before.prefix, "template_prefix": before.template_prefix,
-                       "external_reference_prefix": before.external_reference_prefix}
+                       "external_reference_prefix": before.external_reference_prefix,
+                       "role_prefixes": before.to_dict().get("role_prefixes")}
     if profile is None or any(profile.get(key) != value for key, value in expected_fields.items()):
         raise IssuanceTransitionError("Persisted issuance profile does not match the exact expected old profile")
     profile_oid = next(row["oid"] for row in controls if row["name"] == "tapdb_issuance_profile")
@@ -129,16 +140,37 @@ def _plan(
     if {row["entity"]: row["prefix"] for row in bindings} != before.identity_prefixes():
         raise IssuanceTransitionError("Persisted native identity bindings do not match the exact old profile")
     reference_change = before.external_reference_prefix != after.external_reference_prefix
-    allocator = after.external_reference_prefix if reference_change else after.template_prefix
-    sequence = connection.execute(text("""
+    role_change = before.role_prefixes != after.role_prefixes
+    if role_change:
+        allocators = set(after.identity_prefixes().values())
+        if after.role_prefixes is not None:
+            allocators.update(after.role_prefixes.prefixes())
+        elif after.external_reference_prefix:
+            allocators.add(after.external_reference_prefix)
+        operation = "role-prefix-transition"
+        changes = ["Provision the configured role allocators through native per-prefix sequences",
+                   "Update the issuer's role policy and core identity bindings in the same transaction"]
+    else:
+        allocator = after.external_reference_prefix if reference_change else after.template_prefix
+        allocators = {allocator}
+        operation = "external-reference-prefix-transition" if reference_change else "template-prefix-transition"
+        changes = [f"Provision {allocator} through the native sequence service",
+                   "Replace the prospective allocator for the selected native identity"]
+    sequences = connection.execute(text("""
         SELECT c.oid::bigint AS oid, c.relname AS name, c.relkind AS kind,
                pg_catalog.pg_get_userbyid(c.relowner) AS owner,
                pg_catalog.obj_description(c.oid, 'pg_class') AS annotation
         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-        WHERE n.nspname=:schema AND c.relname=:name
-    """), {"schema": target["schema_name"], "name": allocator.lower() + "_instance_seq"}).mappings().one_or_none()
+        WHERE n.nspname=:schema AND c.relname=ANY(:names)
+    """), {"schema": target["schema_name"],
+           "names": [prefix.lower() + "_instance_seq" for prefix in sorted(allocators)]}).mappings()
+    by_name = {row["name"]: dict(row) for row in sequences}
+    catalog = [{"prefix": prefix, "previous_catalog_entry": by_name.get(prefix.lower() + "_instance_seq")}
+               for prefix in sorted(allocators)]
+    details = {"role_allocators": catalog} if role_change else {
+        ("external_reference_allocator" if reference_change else "template_allocator"): catalog[0]}
     return _seal({
-        "format": _FORMAT, "operation": "external-reference-prefix-transition" if reference_change else "template-prefix-transition",
+        "format": _FORMAT, "operation": operation,
         "status": "planned",
         "native_version": __version__,
         "target": target, "physical_target": physical_target(connection, target),
@@ -150,12 +182,8 @@ def _plan(
                            "add_external_reference_prefix_column": "external_reference_prefix" not in profile,
                            "existing_constraints": constraints,
                            "install_allocator_asset": "allocator_functions.sql"},
-        ("external_reference_allocator" if reference_change else "template_allocator"): {"prefix": allocator,
-                               "previous_catalog_entry": dict(sequence) if sequence is not None else None},
-        "changes": ["Install native unified issuance profile constraints and allocator routines",
-                    f"Provision {allocator} through the native sequence service",
-                    ("Use the registered prefix for newly allocated canonical TapDB object and opaque references"
-                     if reference_change else "Replace the generic_template identity binding and its explicit issuance profile"),
+        **details,
+        "changes": ["Install native unified issuance profile constraints and allocator routines", *changes,
                     "Grant proven native allocator usage to the existing constrained runtime"],
         "preserved": ["all persisted EUIDs", "all template definitions", "all object rows and history",
                       "base allocator and its sequence position", "domain and owner", "runtime scope and producer"],
@@ -164,6 +192,12 @@ def _plan(
 
 def _upgrade_profile_schema(connection: Any, schema_name: str, *, add_column: bool, add_reference_column: bool) -> None:
     table = f"{_ident(schema_name)}.tapdb_issuance_profile"
+    connection.execute(text(f"""
+        ALTER TABLE {table} ADD COLUMN IF NOT EXISTS role_prefixes JSONB
+          CONSTRAINT tapdb_issuance_role_prefixes_check CHECK (
+            role_prefixes IS NULL OR (jsonb_typeof(role_prefixes) = 'object'
+            AND role_prefixes ?& ARRAY['generic', 'template', 'lineage', 'instances']))
+    """))
     if add_reference_column:
         connection.execute(text(f"""
             ALTER TABLE {table} ADD COLUMN external_reference_prefix TEXT
@@ -242,8 +276,17 @@ def transition_issuance_profile(
         connection.execute(text(asset.read_text(encoding="utf-8")))
         params = {"domain": target["domain_code"], "owner": target["owner_repo_name"],
                   "mode": after.mode, "template_prefix": after.template_prefix,
-                  "reference_prefix": after.external_reference_prefix}
-        if plan["operation"] == "external-reference-prefix-transition":
+                  "reference_prefix": after.external_reference_prefix,
+                  "roles": json.dumps(after.role_prefixes.to_dict()) if after.role_prefixes else None}
+        if plan["operation"] == "role-prefix-transition":
+            for item in plan["role_allocators"]:
+                ensure_instance_prefix_sequence(connection, item["prefix"])
+            connection.execute(text(f"""
+                UPDATE {schema}.tapdb_identity_prefix_config SET prefix=:new_prefix, updated_dt=CURRENT_TIMESTAMP
+                WHERE entity=:entity AND domain_code=:domain AND issuer_app_code=:owner
+            """), [{**params, "entity": entity, "new_prefix": prefix}
+                   for entity, prefix in after.identity_prefixes().items()])
+        elif plan["operation"] == "external-reference-prefix-transition":
             ensure_instance_prefix_sequence(connection, after.external_reference_prefix)
         else:
             ensure_instance_prefix_sequence(connection, after.template_prefix)
@@ -253,7 +296,8 @@ def transition_issuance_profile(
             """), params)
         connection.execute(text(f"""
             UPDATE {schema}.tapdb_issuance_profile
-              SET mode=:mode, template_prefix=:template_prefix, external_reference_prefix=:reference_prefix
+              SET mode=:mode, template_prefix=:template_prefix, external_reference_prefix=:reference_prefix,
+                  role_prefixes=CAST(:roles AS jsonb)
             WHERE domain_code=:domain AND issuer_app_code=:owner
         """), params)
         grants = grant_proven_runtime_sequences(connection, {**cfg, "issuance_profile": after.to_dict()})

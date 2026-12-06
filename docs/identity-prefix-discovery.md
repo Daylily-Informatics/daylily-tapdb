@@ -32,6 +32,30 @@ unregistered prefix does not erase historical allocations. Existing assignments,
 generators, bindings, or reservation floors require disposition before a new
 independent database begins issuing that domain/prefix.
 
+## Choose prefixes for future allocations
+
+An issuer can add `role_prefixes` to its native `meta.issuance_profile`. The
+policy has three distinct Meridian tokens, `generic`, `template` and `lineage`,
+and an `instances` mapping. All tokens require the same issuer's explicit
+domain grant. The previous profile still describes the declared prefixes on
+immutable template definitions.
+
+Key each instance rule by a native template category, category/type, or
+category/type/subtype. The most specific matching coordinate wins. A string
+selects one assigned token. A rule with `property` and `values` selects a
+token from a named instance property present at initial insertion. The writer
+must supply a mapped value at that point. Other instance types, including
+typed external references, use the generic allocation. The database allocates
+from the existing per-prefix sequences. The native template supplies object
+type, including when opening an older record.
+
+Use `tapdb db issuance-profile transition` with the current and proposed profile JSON,
+operator attribution and an explicit plan receipt. Apply the receipt on the
+same database. Then update the configured issuance profile for its consumers.
+The transition changes future allocations and preserves existing IDs, counters
+and template definitions. The `role_allocators` in the receipt identify exactly
+which sequences will be used.
+
 ## Existing evidence, without a database connection
 
 `tapdb db identity prefix-from-evidence` consumes existing successful native

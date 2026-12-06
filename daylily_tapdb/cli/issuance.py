@@ -46,14 +46,14 @@ def transition(
         ..., "--expected-profile-json", help="Exact existing native issuance profile JSON"
     ),
     new_profile_json: str = typer.Option(
-        ..., "--new-profile-json", help="Exact requested profile preserving instance allocation"
+        ..., "--new-profile-json", help="Exact requested prospective allocation profile"
     ),
     receipt: Path = typer.Option(
         ..., "--receipt", help="Absolute plan receipt: create first, consume unchanged with --apply"
     ),
     apply: bool = typer.Option(False, "--apply", help="Apply the reviewed prospective allocator transition"),
 ) -> None:
-    """Separate future template or external-reference allocation without changing persisted identities.
+    """Change future role, template or external-reference allocation while retaining persisted identities.
 
     Requires an explicit root --attribution envelope and configured native
     operator. The config retains the expected old profile until apply succeeds.

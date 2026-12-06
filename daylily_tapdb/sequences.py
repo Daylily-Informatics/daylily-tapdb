@@ -249,6 +249,18 @@ def _capture_sequence_inventory(
                 bindings.setdefault(_prefix(value), []).append(
                     {"source": "external_reference_binding", "table": name, **scope}
                 )
+        if name == "tapdb_issuance_profile" and "role_prefixes" in columns:
+            from daylily_tapdb.role_prefixes import RolePrefixes
+
+            condition = " AND " if predicate else " WHERE "
+            policies = connection.execute(text(
+                f"SELECT role_prefixes FROM {qualified}{predicate}{condition}role_prefixes IS NOT NULL"
+            ), parameters).scalars()
+            for policy in policies:
+                for prefix in sorted(RolePrefixes.from_mapping(policy).prefixes()):
+                    bindings.setdefault(prefix, []).append(
+                        {"source": "role_prefix_binding", "table": name, **scope}
+                    )
 
     rows = (
         connection.execute(
