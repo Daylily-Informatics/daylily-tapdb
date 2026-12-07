@@ -16,6 +16,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
+from itertools import batched
 from importlib.resources import files
 from typing import Any, Literal, Sequence, TypeAlias, cast
 from urllib.parse import urlsplit
@@ -169,6 +170,16 @@ class ExternalLinkSpec:
             "assertion_provenance",
             max_length=2048,
         )
+
+
+@dataclass(frozen=True)
+class ExternalLinkWrite:
+    """A proposed association with the source and lineage revisions its caller observed."""
+
+    source: generic_instance
+    spec: ExternalLinkSpec
+    expected_source_revision: int
+    expected_lineage_revision: int | None = None
 
 
 @dataclass(frozen=True)
@@ -724,6 +735,15 @@ class ExternalReferenceService:
         if lock_reference:
             from daylily_tapdb.revisions import lock_records
             lock_records(self.session,[reference])
+        self._validate_claimed_reference(reference, target, prepare_only=prepare_only)
+        if claim.outcome not in {
+            IdentityClaimOutcome.CREATED,
+            IdentityClaimOutcome.EXISTING,
+        }:
+            raise RuntimeError("unsupported natural-identity outcome")
+        return reference
+
+    def _validate_claimed_reference(self, reference, target, *, prepare_only):
         if reference.is_deleted:
             raise ExternalReferenceContractError(
                 "canonical XRF identity is soft-deleted and requires explicit repair"
@@ -768,12 +788,6 @@ class ExternalReferenceService:
             raise ExternalReferenceContractError(
                 "natural-identity winner does not match the requested target"
             )
-        if claim.outcome not in {
-            IdentityClaimOutcome.CREATED,
-            IdentityClaimOutcome.EXISTING,
-        }:
-            raise RuntimeError("unsupported natural-identity outcome")
-        return reference
 
     def _lineage_candidates(
         self,
@@ -799,6 +813,9 @@ class ExternalReferenceService:
     ) -> ExternalLinkOutcome:
         reference = self._claim_reference(source, spec.target)
         candidates = self._lineage_candidates(source, reference, spec.relationship_type)
+        return self._apply_assertion(source, spec, reference, candidates, flush=True)
+
+    def _apply_assertion(self, source, spec, reference, candidates, *, flush):
         active = [item for item in candidates if not item.is_deleted]
         deleted = [item for item in candidates if item.is_deleted]
         if len(active) > 1:
@@ -840,7 +857,8 @@ class ExternalReferenceService:
             lineage.is_deleted = False
             lineage.bstatus = "active"
             lineage.json_addl = {"properties": assertion_properties}
-            self.session.flush()
+            if flush:
+                self.session.flush()
             return ExternalLinkOutcome("reactivated", reference, lineage)
 
         lineage = generic_instance_lineage(
@@ -861,8 +879,9 @@ class ExternalReferenceService:
             json_addl={"properties": assertion_properties},
         )
         self.session.add(lineage)
-        self.session.flush()
-        _require_persisted_euid(lineage.euid, "lineage.euid")
+        if flush:
+            self.session.flush()
+            _require_persisted_euid(lineage.euid, "lineage.euid")
         return ExternalLinkOutcome("created", reference, lineage)
 
     def attach(self, source: generic_instance, spec: ExternalLinkSpec, *,
@@ -891,6 +910,95 @@ class ExternalReferenceService:
         if owner_validator is not None:
             owner_validator(self.session,source,reference,spec)
         return self._attach_locked(source,spec)
+
+    def attach_many(self, writes: Sequence[ExternalLinkWrite], *, owner_validator=None) -> tuple[ExternalLinkOutcome, ...]:
+        """Attach a batch under native identity, revision, authority and lineage rules.
+
+        Revisions describe the caller's observation before this batch. Identical
+        assertions share a single edge. The outer transaction stays caller-owned.
+        """
+        if not writes:
+            return ()
+        with self.session.begin_nested():
+            return self._attach_many_in_transaction(writes, owner_validator)
+
+    def _attach_many_in_transaction(self, writes, owner_validator):
+        from daylily_tapdb.revisions import RevisionConflict, require_revision
+
+        endpoints = {}
+        target_sources = {}
+        for write in writes:
+            source, target = write.source, write.spec.target
+            self._require_source(source)
+            if isinstance(target, ExternalIdentifierTarget) and target.scope == "tenant" and target.tenant_id != source.tenant_id:
+                raise ValueError("tenant-scoped identifier tenant_id must equal source.tenant_id")
+            endpoints[source.uid] = source.euid
+            target_sources[(source.domain_code, target)] = source
+
+        # Resolve each distinct scoped target with the normal collision-safe
+        # identity factory. A common target has one natural claim in this batch.
+        targets = {}
+        for key in sorted(target_sources, key=lambda key: (key[0], key[1].identity_key, repr(key[1]))):
+            source, target = target_sources[key], key[1]
+            ref = self._claim_reference(source, target, prepare_only=True)
+            targets[key] = ref
+            endpoints[ref.uid] = ref.euid
+
+        locked = {}
+        for batch in batched(sorted(endpoints), 500):
+            rows = (self.session.query(generic_instance).filter(generic_instance.uid.in_(batch))
+                    .order_by(generic_instance.uid).with_for_update().populate_existing())
+            for row in rows:
+                if row.is_deleted or row.euid != endpoints[row.uid]:
+                    raise ValueError("association endpoints must be active")
+                locked[row.uid] = row
+        if len(locked) != len(endpoints):
+            raise LookupError("association endpoint is not visible in the caller's transaction")
+        for (_, target), ref in targets.items():
+            self._validate_claimed_reference(locked[ref.uid], target, prepare_only=False)
+
+        edges = []
+        for write in writes:
+            source = locked[write.source.uid]
+            require_revision(source, write.expected_source_revision)
+            ref = targets[(source.domain_code, write.spec.target)]
+            edges.append((source.uid, ref.uid, write.spec.relationship_type))
+
+        lineage = generic_instance_lineage
+        candidates = {}
+        for batch in batched(sorted(set(edges)), 500):
+            rows = (self.session.query(lineage)
+                    .filter(tuple_(lineage.parent_instance_uid, lineage.child_instance_uid, lineage.relationship_type).in_(batch))
+                    .order_by(lineage.parent_instance_uid, lineage.child_instance_uid, lineage.relationship_type, lineage.uid)
+                    .with_for_update().populate_existing())
+            for edge in rows:
+                key = (edge.parent_instance_uid, edge.child_instance_uid, edge.relationship_type)
+                if key in candidates:
+                    raise ExternalReferenceContractError("ambiguous lineage history")
+                candidates[key] = edge
+
+        for key, write in zip(edges, writes):
+            edge = candidates.get(key)
+            if edge is not None:
+                require_revision(edge, write.expected_lineage_revision)
+            elif write.expected_lineage_revision is not None:
+                raise RevisionConflict("expected lineage does not exist")
+
+        applied = {}
+        outcomes = []
+        for key, write in zip(edges, writes):
+            source, ref = locked[key[0]], locked[key[1]]
+            if owner_validator is not None:
+                owner_validator(self.session, source, ref, write.spec)
+            edge = applied.get(key) or candidates.get(key)
+            outcome = self._apply_assertion(source, write.spec, ref, [edge] if edge is not None else [], flush=False)
+            applied[key] = outcome.lineage
+            outcomes.append(outcome)
+        self.session.flush()
+        for outcome in outcomes:
+            if outcome.status == "created":
+                _require_persisted_euid(outcome.lineage.euid, "lineage.euid")
+        return tuple(outcomes)
 
     def _find_reference(self, target: ExternalTarget) -> generic_instance | None:
         from sqlalchemy import text
