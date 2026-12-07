@@ -7,6 +7,7 @@ owns allocation through its existing shared per-prefix sequences.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from sqlalchemy import event
 from sqlalchemy.orm import Session
 
 from daylily_tapdb.euid import EUIDConfig, normalize_prefix
+from daylily_tapdb.role_prefixes import RolePrefixes
 
 _PROFILE_INFO = "tapdb.issuance_profile"
 _OWNER_INFO = "tapdb.issuance_owner"
@@ -27,12 +29,22 @@ class IssuanceProfile:
     mode: Literal["canonical", "single_prefix", "template_split"]
     prefix: str | None = None
     template_prefix: str | None = None
+    external_reference_prefix: str | None = None
+    role_prefixes: RolePrefixes | None = None
 
     def __post_init__(self) -> None:
+        if self.role_prefixes is not None and not isinstance(self.role_prefixes, RolePrefixes):
+            raise ValueError("role_prefixes must be a validated RolePrefixes policy")
         if type(self.version) is not int or self.version != 1:
             raise ValueError("issuance_profile.version must be 1")
         if not isinstance(self.mode, str) or self.mode not in {"canonical", "single_prefix", "template_split"}:
             raise ValueError("issuance_profile.mode must be canonical, single_prefix, or template_split")
+        if self.external_reference_prefix is not None and (
+            self.mode != "canonical"
+            or not isinstance(self.external_reference_prefix, str)
+            or normalize_prefix(self.external_reference_prefix) != self.external_reference_prefix
+        ):
+            raise ValueError("external_reference_prefix requires canonical issuance and an exact Meridian prefix")
         if self.mode == "canonical":
             if self.prefix is not None:
                 raise ValueError("canonical issuance_profile must not specify prefix")
@@ -62,9 +74,17 @@ class IssuanceProfile:
             required.add("prefix")
         if value.get("mode") == "template_split" or "template_prefix" in value:
             required.add("template_prefix")
+        if "external_reference_prefix" in value:
+            required.add("external_reference_prefix")
+            if value["external_reference_prefix"] is None:
+                raise ValueError("An explicit external_reference_prefix must be an exact Meridian prefix")
+        values = dict(value)
+        if "role_prefixes" in values:
+            required.add("role_prefixes")
+            values["role_prefixes"] = RolePrefixes.from_mapping(values["role_prefixes"])
         if set(value) != required:
             raise ValueError(f"issuance_profile must contain exactly {sorted(required)}")
-        return cls(**dict(value))
+        return cls(**values)
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {"version": self.version, "mode": self.mode}
@@ -72,6 +92,10 @@ class IssuanceProfile:
             result["prefix"] = self.prefix
         if self.template_prefix is not None:
             result["template_prefix"] = self.template_prefix
+        if self.external_reference_prefix is not None:
+            result["external_reference_prefix"] = self.external_reference_prefix
+        if self.role_prefixes is not None:
+            result["role_prefixes"] = self.role_prefixes.to_dict()
         return result
 
     def instance_prefix(self, declared_prefix: str) -> str:
@@ -91,14 +115,20 @@ class IssuanceProfile:
             self.mode == "canonical" or normalized == self.prefix
         )
 
-    def identity_prefix(self, entity: str) -> str:
+    def declared_core_prefix(self, entity: str) -> str:
         try:
             canonical = EUIDConfig().CORE_PREFIXES[entity]
         except KeyError as exc:
             raise ValueError(f"Unknown native identity entity: {entity!r}") from exc
+        return self.instance_prefix(canonical)
+
+    def identity_prefix(self, entity: str) -> str:
+        declared = self.declared_core_prefix(entity)
+        if self.role_prefixes is not None:
+            return self.role_prefixes.identity_prefix(entity)
         if entity == "generic_template" and self.template_prefix is not None:
             return cast(str, self.template_prefix)
-        return self.instance_prefix(canonical)
+        return declared
 
     def identity_prefixes(self) -> dict[str, str]:
         return {name: self.identity_prefix(name) for name in EUIDConfig().CORE_PREFIXES}
@@ -107,7 +137,7 @@ class IssuanceProfile:
         return "daylily-tapdb" if self.mode == "canonical" else owner_repo_name
 
     def identity_prefix_owner(self, entity: str, owner_repo_name: str) -> str:
-        if entity == "generic_template" and self.template_prefix is not None:
+        if self.role_prefixes is not None or (entity == "generic_template" and self.template_prefix is not None):
             return owner_repo_name
         return self.core_prefix_owner(owner_repo_name)
 
@@ -140,6 +170,8 @@ def issuance_profile_binding_sql(cfg: Mapping[str, Any]) -> str:
     domain, owner = literal(cfg["domain_code"]), literal(cfg["owner_repo_name"])
     mode, prefix = literal(profile.mode), literal(profile.prefix)
     template_prefix = literal(profile.template_prefix)
+    reference_prefix = literal(profile.external_reference_prefix)
+    roles = literal(json.dumps(profile.role_prefixes.to_dict()) if profile.role_prefixes else None)
     return f"""
     DO $tapdb_issuance$
     BEGIN
@@ -148,14 +180,16 @@ def issuance_profile_binding_sql(cfg: Mapping[str, Any]) -> str:
         WHERE domain_code = {domain} AND issuer_app_code = {owner}
           AND (version <> {profile.version} OR mode <> {mode}
             OR prefix IS DISTINCT FROM {prefix}
-            OR template_prefix IS DISTINCT FROM {template_prefix})
+            OR template_prefix IS DISTINCT FROM {template_prefix}
+            OR external_reference_prefix IS DISTINCT FROM {reference_prefix}
+            OR role_prefixes IS DISTINCT FROM {roles}::jsonb)
       ) THEN
         RAISE EXCEPTION 'Existing native issuance profile conflicts with explicit configuration';
       END IF;
     END;
     $tapdb_issuance$;
-    INSERT INTO {table}(domain_code, issuer_app_code, version, mode, prefix, template_prefix)
-    VALUES ({domain}, {owner}, {profile.version}, {mode}, {prefix}, {template_prefix})
+    INSERT INTO {table}(domain_code, issuer_app_code, version, mode, prefix, template_prefix, external_reference_prefix, role_prefixes)
+    VALUES ({domain}, {owner}, {profile.version}, {mode}, {prefix}, {template_prefix}, {reference_prefix}, {roles}::jsonb)
     ON CONFLICT (domain_code, issuer_app_code) DO NOTHING;
     """
 
@@ -166,6 +200,14 @@ def claim_configured_template_prefix(cfg: Mapping[str, Any]) -> None:
     Registry first-assignment review remains an operator prerequisite. This
     operation never discovers a replacement prefix or changes another claim.
     """
+    profile = profile_from_config(cfg)
+    if profile.mode != "canonical" or not profile.template_prefix:
+        raise ValueError("An explicit canonical template_prefix is required for registration")
+    claim_issuer_prefix(cfg, profile.template_prefix)
+
+
+def claim_issuer_prefix(cfg: Mapping[str, Any], prefix: str) -> None:
+    """Record a domain-holder assignment in the explicitly selected writable registry."""
     import fcntl
     import json
     import os
@@ -176,9 +218,8 @@ def claim_configured_template_prefix(cfg: Mapping[str, Any]) -> None:
         assert_registered_domain, load_prefix_ownership_registry, normalize_owner_repo_name,
     )
 
-    profile = profile_from_config(cfg)
-    if profile.mode != "canonical" or not profile.template_prefix:
-        raise ValueError("An explicit canonical template_prefix is required for registration")
+    if not isinstance(prefix, str) or normalize_prefix(prefix) != prefix:
+        raise ValueError("An exact Meridian prefix is required for registration")
     domain = assert_registered_domain(str(cfg["domain_code"]),
         path=str(cfg["domain_registry_path"]), governance_authorization=cfg.get("governance_authorization"))
     owner = normalize_owner_repo_name(str(cfg["owner_repo_name"]))
@@ -187,16 +228,16 @@ def claim_configured_template_prefix(cfg: Mapping[str, Any]) -> None:
         raise ValueError("An absolute prefix ownership registry path is required")
     with Path(str(path) + ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        registered = load_prefix_ownership_registry(path).get((domain, profile.template_prefix))
+        registered = load_prefix_ownership_registry(path).get((domain, prefix))
         if registered is not None:
             if registered != owner:
-                raise ValueError("Configured template prefix is already owned by another repository")
+                raise ValueError("Requested prefix is already owned by another repository")
             return
         value = json.loads(path.read_text())
         claims = value["ownership"][domain]
         if not isinstance(claims, dict):
             raise ValueError("The selected domain requires an explicit ownership mapping")
-        claims[profile.template_prefix] = {"issuer_app_code": owner}
+        claims[prefix] = {"issuer_app_code": owner}
         attributes = path.stat()
         with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as output:
             temporary = Path(output.name)

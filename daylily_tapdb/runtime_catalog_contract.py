@@ -146,6 +146,7 @@ _TRIGGER = re.compile(
 )
 _TYPES = {
     "TEXT": (25, "text"),
+    "TEXT[]": (1009, "text[]"),
     "BIGINT": (20, "bigint"),
     "JSONB": (3802, "jsonb"),
     "BOOLEAN": (16, "boolean"),
@@ -171,6 +172,7 @@ def _validate_allocator_copies(assets: dict[str, str]) -> None:
     signatures = {
         "tapdb_resolve_issuance_prefix": "declared_prefix TEXT",
         "tapdb_require_instance_prefix": "declared_prefix TEXT",
+        "tapdb_role_instance_prefix": "template_category TEXT, template_type TEXT, template_subtype TEXT, object_properties JSONB, roles JSONB",
         "tapdb_get_identity_prefix": "entity_name TEXT",
         "set_generic_template_euid": "",
         "set_generic_instance_euid": "",
