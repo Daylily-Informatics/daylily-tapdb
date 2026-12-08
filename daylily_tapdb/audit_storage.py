@@ -47,6 +47,7 @@ GRANT {role} TO {admin};
 GRANT USAGE, CREATE ON SCHEMA {ns} TO {role};
 REVOKE ALL ON TABLE {ns}.audit_log FROM PUBLIC;
 GRANT INSERT ON TABLE {ns}.audit_log TO {role};
+GRANT EXECUTE ON FUNCTION {ns}.tapdb_can_register_object_reference(jsonb) TO {role};
 GRANT SELECT ON TABLE {ns}.generic_template, {ns}.tapdb_history_epoch, {ns}.tapdb_identity_prefix_config, {ns}.tapdb_issuance_profile TO {role};
 ALTER FUNCTION {ns}.record_insert() OWNER TO {role};
 ALTER FUNCTION {ns}.record_update() OWNER TO {role};

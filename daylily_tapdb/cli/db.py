@@ -1227,6 +1227,10 @@ def db_schema_apply(
     if not identity_file.is_file():
         ccyo_out.error(f"Required identity authorization asset not found: {identity_file}")
         raise SystemExit(1)
+    reference_access_file = schema_file.parent / "object_reference_access.sql"
+    if not reference_access_file.is_file():
+        ccyo_out.error(f"Required object-reference authorization asset not found: {reference_access_file}")
+        raise SystemExit(1)
     schema_name = _get_schema_name(env)
     runtime_user = str(cfg["user"])
     operator_user = str(_auth_for_connection_role(cfg, "operator")["user"])
@@ -1257,6 +1261,8 @@ def db_schema_apply(
         + rls_file.read_text(encoding="utf-8")
         + "\n"
         + identity_file.read_text(encoding="utf-8")
+        + "\n"
+        + reference_access_file.read_text(encoding="utf-8")
         + "\n"
         + audit_writer_install_sql(str(cfg["database"]), schema_name, operator_user)
         + "\n"

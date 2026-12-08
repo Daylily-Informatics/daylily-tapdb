@@ -295,7 +295,7 @@ def apply_adoption(
         allocation_reservation=reservation, operation_sha256=plan["sha256"],
     )
     assets = security_assets()
-    for name in ("tapdb_schema.sql", "rls.sql", "runtime_identity_authorization.sql"):
+    for name in ("tapdb_schema.sql", "rls.sql", "runtime_identity_authorization.sql", "object_reference_access.sql"):
         connection.exec_driver_sql(assets[name].replace("%", "%%"))
     connection.execute(text(issuance_profile_binding_sql(cfg)))
     connection.exec_driver_sql(

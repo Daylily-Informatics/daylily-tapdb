@@ -56,7 +56,8 @@ def security_assets() -> dict[str, str]:
     """Read only the imported distribution's assets, never cwd discovery."""
     return {
         name: _asset_path(name).read_text(encoding="utf-8")
-        for name in ("tapdb_schema.sql", "rls.sql", "allocator_functions.sql", "runtime_identity_authorization.sql")
+        for name in ("tapdb_schema.sql", "rls.sql", "allocator_functions.sql", "runtime_identity_authorization.sql",
+                     "object_reference_access.sql")
     }
 
 
@@ -213,7 +214,8 @@ def canonical_security_contract(schema_name: str, schema_sql: str) -> dict[str, 
     pinned = set()
     for block in re.findall(
         r"DO \$tapdb_pin_[a-z_]+\$(.*?)END;\s*\$tapdb_pin_[a-z_]+\$;",
-        assets["rls.sql"] + "\n" + assets["allocator_functions.sql"] + "\n" + assets["runtime_identity_authorization.sql"],
+        "\n".join(assets[name] for name in ("rls.sql", "allocator_functions.sql", "runtime_identity_authorization.sql",
+                                           "object_reference_access.sql")),
         re.S,
     ):
         names = re.search(
@@ -226,7 +228,8 @@ def canonical_security_contract(schema_name: str, schema_sql: str) -> dict[str, 
         pinned.update(re.findall(r"'([a-z_]+)'", names[1]))
     # Allocators are checked byte-for-byte above, then parsed once from the
     # standalone base copy. Do not let last-wins parsing conceal copy drift.
-    for source in (assets["tapdb_schema.sql"], assets["rls.sql"], assets["runtime_identity_authorization.sql"]):
+    for source in (assets["tapdb_schema.sql"], assets["rls.sql"], assets["runtime_identity_authorization.sql"],
+                   assets["object_reference_access.sql"]):
         matches = list(_FUNCTION.finditer(source))
         if len(matches) != len(
             re.findall(r"^CREATE OR REPLACE FUNCTION ", source, re.M)
@@ -321,6 +324,16 @@ def canonical_security_contract(schema_name: str, schema_sql: str) -> dict[str, 
         "functions": functions,
         "triggers": triggers,
         "policies": policy_expressions(schema_sql),
+        "insert_policies": {
+            ("generic_instance", "tapdb_object_reference_insert"):
+                f"((tenant_id IS NULL) AND {schema_sql}.tapdb_can_register_object_reference(to_jsonb(generic_instance.*)))",
+            ("audit_log", "tapdb_object_reference_audit_insert"):
+                "((tenant_id IS NULL) AND (rel_table_name = 'generic_instance'::text) AND "
+                "(operation_type = 'INSERT'::text) AND "
+                f"{schema_sql}.tapdb_can_register_object_reference((json_addl -> 'after'::text)) AND "
+                f"(domain_code = {schema_sql}.tapdb_current_domain_code()) AND "
+                f"(issuer_app_code = {schema_sql}.tapdb_current_owner_repo_name()))",
+        },
     }
 
 
@@ -349,6 +362,7 @@ def validate_managed_security(
     expected_policies.update(
         (table, table + "_scope_isolation") for table in contract["policies"]
     )
+    expected_policies.update(contract["insert_policies"])
     actual_policies = [row for row in policies if row["relation"] in managed_tables]
     if {(row["relation"], row["name"]) for row in actual_policies} != expected_policies:
         raise RuntimeCatalogContractError(
@@ -356,25 +370,29 @@ def validate_managed_security(
         )
     for row in actual_policies:
         operator = row["name"] == "tapdb_operator_access"
-        expected = (
-            ("true", "true") if operator else contract["policies"][row["relation"]]
-        )
+        insert_check = contract["insert_policies"].get((row["relation"], row["name"]))
+        if insert_check is not None:
+            expected = (None, insert_check)
+        elif operator:
+            expected = ("true", "true")
+        else:
+            expected = contract["policies"][row["relation"]]
         if (
             row["roles"] != (f"{{{owner_oid}}}" if operator else "{0}")
             or row["permissive"] is not True
-            or row["command"] != "*"
+            or row["command"] != ("a" if insert_check is not None else "*")
         ):
             raise RuntimeCatalogContractError(
                 "Runtime/operator policy authority differs from canonical metadata"
             )
-        if any(
-            not isinstance(row.get(field), str)
-            or expression_tokens(row[field]) != expression_tokens(value)
-            for field, value in zip(("using", "with_check"), expected, strict=True)
-        ):
-            raise RuntimeCatalogContractError(
-                "Runtime/operator policy authority differs from canonical expressions"
-            )
+        for field, value in zip(("using", "with_check"), expected, strict=True):
+            actual = row.get(field)
+            if value is None and actual is None:
+                continue
+            if value is None or not isinstance(actual, str) or expression_tokens(actual) != expression_tokens(value):
+                raise RuntimeCatalogContractError(
+                    "Runtime/operator policy authority differs from canonical expressions"
+                )
     actual_functions = {(row["name"], row["arguments"]): row for row in functions}
     routine_grants = []
     for key, expected in contract["functions"].items():

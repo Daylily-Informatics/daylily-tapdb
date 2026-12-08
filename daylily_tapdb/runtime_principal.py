@@ -59,7 +59,8 @@ _READABLE = {
 }
 _SCOPE = "tapdb_runtime_principal_scope"
 _IDENTITY_ACCESS = "tapdb_runtime_identity_access"
-_PRIVATE = {_SCOPE, _IDENTITY_ACCESS}
+_REFERENCE_ACCESS = "tapdb_object_reference_access"
+_PRIVATE = {_SCOPE, _IDENTITY_ACCESS, _REFERENCE_ACCESS}
 
 
 class RuntimePrincipalError(RuntimeError):
@@ -1388,6 +1389,73 @@ def set_runtime_identity_access(
         "ordinary_scope_unchanged": True,
     })
     _write_receipt(result_path, result)
+    return result
+
+
+def set_object_reference_access(
+    cfg: Mapping[str, Any], *, enabled: bool, reason: str, receipt_path: Path, apply: bool = False,
+) -> dict[str, Any]:
+    """Enroll the configured tenant login for canonical object-reference registration."""
+    target = _target(cfg)
+    if not target["tenant_id"] or target["allow_global_claims"]:
+        raise RuntimePrincipalError("Object-reference enrollment requires a tenant login without general global claims")
+    if type(enabled) is not bool:
+        raise RuntimePrincipalError("enabled must be an explicit boolean")
+    reason = _exact(reason, "reason")
+    receipt_path = Path(receipt_path)
+    if not receipt_path.is_absolute():
+        raise RuntimePrincipalError("receipt_path must be absolute")
+    result_path = receipt_path.with_name(receipt_path.stem + ".result.json")
+    if not apply and (receipt_path.exists() or result_path.exists()):
+        raise RuntimePrincipalError("Select an unused object-reference plan receipt")
+    reviewed = json.loads(receipt_path.read_text()) if apply else None
+    schema = _ident(target["schema_name"])
+    with operator_connection(cfg, isolation_level="SERIALIZABLE", read_only=not apply) as connection:
+        binding = build_runtime_principal_binding_plan(connection, cfg)
+        if binding["existing_scope"] is None:
+            raise RuntimePrincipalError("Bind the configured tenant role before enrolling it for object references")
+        template = connection.execute(text(f"""
+            SELECT uid, euid FROM {schema}.generic_template
+            WHERE domain_code = :domain AND issuer_app_code = :owner AND tenant_id IS NULL
+              AND (category, type, subtype, version) = ('reference','external_identifier','tapdb_object','2.0')
+              AND polymorphic_discriminator = 'generic_template' AND NOT is_deleted AND bstatus = 'active'
+        """), {"domain": target["domain_code"], "owner": target["owner_repo_name"]}).mappings().one_or_none()
+        if template is None:
+            raise RuntimePrincipalError("The tenant's canonical TapDB-object reference template is unavailable")
+        params = {"role": target["user"], "uid": template["uid"], "enabled": enabled, "reason": reason}
+        current = connection.execute(text(f"""
+            SELECT template_uid, enabled, plan_sha256 FROM {schema}.{_REFERENCE_ACCESS} WHERE role_name = :role
+        """), params).mappings().one_or_none()
+        if current is not None and current["template_uid"] != template["uid"]:
+            raise RuntimePrincipalError("The enrolled canonical reference template has changed")
+        request = {"format": _FORMAT, "operation": "object-reference-access", "target": target,
+                   "template": dict(template), "enabled": enabled, "reason": reason}
+        if apply and isinstance(reviewed, dict) and current is not None and current["plan_sha256"] == reviewed.get("sha256"):
+            if reviewed != _seal(reviewed) or any(reviewed.get(k) != v for k, v in request.items()):
+                raise RuntimePrincipalError("The applied object-reference receipt names a different request")
+            plan = reviewed
+        else:
+            plan = _seal({**request, "status": "planned", "catalog_sha256": binding["sha256"],
+                          "previous": dict(current) if current is not None else None})
+            if not apply:
+                _write_receipt(receipt_path, plan)
+                return plan
+            if reviewed != plan:
+                raise RuntimePrincipalError("Object-reference access receipt is stale or names a different request")
+            connection.execute(text(f"""
+                INSERT INTO {schema}.{_REFERENCE_ACCESS}
+                    (role_name, template_uid, enabled, approved_by, reason, plan_sha256)
+                VALUES (:role, :uid, :enabled, session_user, :reason, :digest)
+                ON CONFLICT (role_name) DO UPDATE SET enabled = EXCLUDED.enabled,
+                    approved_by = session_user, approved_at = clock_timestamp(),
+                    reason = EXCLUDED.reason, plan_sha256 = EXCLUDED.plan_sha256
+            """), {**params, "digest": plan["sha256"]})
+    result = _seal({**request, "status": "applied", "plan_sha256": plan["sha256"]})
+    if result_path.exists():
+        if json.loads(result_path.read_text()) != result:
+            raise RuntimePrincipalError("The existing object-reference result names a different request")
+    else:
+        _write_receipt(result_path, result)
     return result
 
 
