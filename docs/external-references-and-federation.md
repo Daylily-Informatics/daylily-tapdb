@@ -104,7 +104,11 @@ supported lifecycle writer.
 ## Public lifecycle API
 
 A tenant login that records federated evidence can register the local canonical
-TapDB-object reference with a template-specific grant. The schema operator runs
+TapDB-object reference with a template-specific grant. On an existing bound
+schema, the operator can install the packaged policy in one transaction with
+`tapdb --config CONFIG db schema install-object-reference-access`. This
+operation installs the reference policies and gives the configured runtime and
+audit writer access to their predicate. The schema operator then runs
 `tapdb --config CONFIG db runtime-principal object-reference-access --grant
 --reason REASON --receipt ABSOLUTE_PATH`, then applies that receipt with
 `--apply`. Use `--revoke` for a subsequent withdrawal. Source lineages stay in

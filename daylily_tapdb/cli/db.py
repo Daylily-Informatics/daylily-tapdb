@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Annotated, Any, Mapping, Optional
 from urllib.parse import urlencode
 
@@ -1149,6 +1150,44 @@ def db_delete(
     ccyo_out.success(f"Database '{db_name}' deleted")
 
 
+def _apply_operator_bundle(env: Environment, bundle: str) -> tuple[bool, str]:
+    # psql reads the transaction from a private file. Linux bounds each argv
+    # entry independently of the total size permitted for the command line.
+    with NamedTemporaryFile(mode="w", suffix=".sql", encoding="utf-8") as script:
+        script.write(bundle)
+        script.flush()
+        return _run_psql(env, file=Path(script.name), connection_role="operator")
+
+
+@schema_app.command("install-object-reference-access")
+def install_object_reference_access() -> None:
+    """Install the optional object-reference policy on a provisioned TapDB schema."""
+    from daylily_tapdb.audit_storage import audit_writer_role
+    from daylily_tapdb.runtime_catalog_contract import security_assets
+
+    env = Environment.target
+    cfg = _get_db_config(env)
+    schema = str(cfg["schema_name"])
+    runtime = _quoted_sql_ident(str(cfg["user"]))
+    audit_writer = audit_writer_role(str(cfg["database"]), schema)
+    function = f"{_quoted_sql_ident(schema)}.tapdb_can_register_object_reference(jsonb)"
+    asset = security_assets()["object_reference_access.sql"]
+    # The owner-authenticated connection establishes its exact search path.
+    # Install the packaged capability and its audit-writer permission atomically.
+    bundle = "\n".join([
+        "BEGIN;", asset,
+        f"REVOKE ALL ON TABLE {_quoted_sql_ident(schema)}.tapdb_object_reference_access FROM {runtime};",
+        f"REVOKE EXECUTE ON FUNCTION {function} FROM PUBLIC;",
+        f"GRANT EXECUTE ON FUNCTION {function} TO {_quoted_sql_ident(audit_writer)}, {runtime};",
+        "COMMIT;",
+    ])
+    ok, output = _apply_operator_bundle(env, bundle)
+    if not ok:
+        ccyo_out.error(f"Object-reference policy installation failed:\n{output}")
+        raise SystemExit(1)
+    ccyo_out.success("Installed the object-reference policy; enrollment is a separate runtime-principal operation")
+
+
 @schema_app.command("apply")
 def db_schema_apply(
     reinitialize: bool = typer.Option(
@@ -1278,7 +1317,7 @@ def db_schema_apply(
         + ";\n"
         + "\nCOMMIT;\n"
     )
-    success, psql_out = _run_psql(env, sql=schema_bundle, connection_role="operator")
+    success, psql_out = _apply_operator_bundle(env, schema_bundle)
     if not success:
         ccyo_out.error(f"Schema apply failed:\n{psql_out}")
         _log_operation(env.value, "SCHEMA_APPLY_FAILED", psql_out[:200])
