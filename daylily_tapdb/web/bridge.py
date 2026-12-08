@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable
 from dataclasses import dataclass, field
+from inspect import isawaitable
 from typing import Any, Callable, Mapping
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, RedirectResponse
 
 TapdbUrlResolver = str | Callable[[Request], str]
-TapdbUserResolver = Callable[[Request], Mapping[str, Any] | None]
+TapdbHostUser = Mapping[str, Any] | None
+TapdbUserResolver = Callable[[Request], TapdbHostUser | Awaitable[TapdbHostUser]]
 TapdbContextResolver = Callable[[Request], Mapping[str, Any]]
 
 
@@ -183,11 +186,13 @@ class TapdbHostBridgeMount:
             return
 
         request = Request(scope, receive)
-        user = normalize_host_user(
-            self.bridge.resolve_user(request)
-            if self.bridge.resolve_user is not None
-            else None
-        )
+        resolve_user = self.bridge.resolve_user
+        identity = resolve_user(request) if resolve_user is not None else None
+        # Await the host in the request task so its verified actor is available
+        # to the mounted application and its transaction context.
+        if isawaitable(identity):
+            identity = await identity
+        user = normalize_host_user(identity)
         if user is None:
             if _is_api_scope(scope):
                 await JSONResponse(
