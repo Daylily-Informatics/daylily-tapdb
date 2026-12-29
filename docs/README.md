@@ -14,6 +14,7 @@ share one typed persistence model and one explicit database target.
 
 | I want to… | Start here | Then read |
 | --- | --- | --- |
+| Trace a report to an input held by another service | [Follow the evidence](dayhoff-guide.md) | [External references](external-references-and-federation.md) |
 | Explain a result or follow its supporting path | [Semantic queries](semantic-queries.md) | [Headless HTTP API](api-host.md) |
 | Replace a disputed input and preserve the record | [Input corrections](input-corrections.md) | [History and integrity](tapdb-11-integrity.md) |
 | Understand gaps across owners | [Federated coverage](federated-coverage.md) | [Combined search](combined-search.md) |
