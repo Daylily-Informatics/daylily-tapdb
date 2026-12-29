@@ -12,6 +12,11 @@ why an answer changed, or tell an empty result from an incomplete search.
 The records, history and rules stay with their owners. Local queries run
 on PostgreSQL without a separate graph database.
 
+For a result assembled from several services, see [Trace a result across
+service boundaries](docs/dayhoff-guide.md). The guide distinguishes a local
+assertion from the target owner’s evidence and explains how to read a
+partial or truncated graph.
+
 [Read the 20.0.5 release notes](https://github.com/Daylily-Informatics/daylily-tapdb/blob/20.0.5/docs/tapdb-20-release-notes.md) ·
 [Define a rule and explain a result](https://github.com/Daylily-Informatics/daylily-tapdb/blob/20.0.5/docs/semantic-queries.md) ·
 [Upgrade from 19.x](https://github.com/Daylily-Informatics/daylily-tapdb/blob/20.0.5/docs/semantic-adaptor-migration.md)
